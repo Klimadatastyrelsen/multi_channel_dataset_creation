@@ -9,11 +9,15 @@ size, including non-square pixels.
 Example:
 
   python extract_data_from_vrt.py \\
-    --vrt path/to/dsm.vrt \\
+    --vrt path/to/dsm.vrt path/to/dtm.vrt \\
     --images_folder path/to/images \\
     --images_txt path/to/2021all.txt \\
-    --output_folder path/to/DSM \\
+    --output_folder path/to/DSM path/to/DTM \\
     --workers 4
+
+``--vrt`` and ``--output_folder`` are paired by order. Omit ``--images_txt``
+to use every GeoTIFF. One text file is used for every VRT. Several text files
+must be one per VRT, in the same order.
 """
 from __future__ import annotations
 
@@ -302,12 +306,38 @@ def vrt_jobs(vrt_path: Path, footprints: Sequence[dict], output_folder: Path) ->
     ]
 
 
-def run_vrt_jobs(jobs: Sequence[dict], workers: int) -> List[str]:
+def load_footprints(folder: Path, images_txt: Optional[Path]) -> List[dict]:
+    """Footprints for every GeoTIFF, or for the names listed in ``images_txt``."""
+    names = read_image_names(images_txt) if images_txt is not None else None
+    tif_paths = select_geotiffs(folder, names)
+    if not tif_paths:
+        source = images_txt if images_txt is not None else folder
+        raise ValueError(f"No GeoTIFFs to cut for {source}")
+    if names is not None:
+        log.info("Selected %d images listed in %s", len(tif_paths), images_txt)
+    return [image_footprint(path) for path in tif_paths]
+
+
+def resolve_txts(n_vrts: int, images_txt: Optional[Sequence[Path]]) -> List[Optional[Path]]:
+    """No list, one list for every VRT, or one list per VRT."""
+    if not images_txt:
+        return [None] * n_vrts
+    if len(images_txt) == 1:
+        return [images_txt[0]] * n_vrts
+    if len(images_txt) != n_vrts:
+        raise ValueError(
+            f"--images_txt must be omitted, a single file, or one file per --vrt "
+            f"({n_vrts} VRTs, {len(images_txt)} text files)"
+        )
+    return list(images_txt)
+
+
+def run_vrt_jobs(jobs: Sequence[dict], workers: int, desc: str = "Cutting") -> List[str]:
     """Cut every job. Return error lines for the ones that failed."""
     failed: List[str] = []
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="vrt") as pool:
         futures = {pool.submit(cut_vrt_group, [job]): job for job in jobs}
-        with tqdm(total=len(jobs), desc="Cutting", unit="tile") as pbar:
+        with tqdm(total=len(jobs), desc=desc, unit="tile") as pbar:
             for fut in as_completed(futures):
                 job = futures[fut]
                 try:
@@ -324,7 +354,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--vrt", type=Path, required=True, help="VRT to cut")
+    parser.add_argument(
+        "--vrt",
+        type=Path,
+        nargs="+",
+        required=True,
+        help="VRTs to cut. Paired in order with --output_folder",
+    )
     parser.add_argument(
         "--images_folder",
         type=Path,
@@ -334,13 +370,21 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--images_txt",
         type=Path,
+        nargs="+",
         default=None,
         help=(
-            "Optional text file of image filenames to process, one per line. "
-            "Default: every GeoTIFF in --images_folder"
+            "Optional text files of image filenames, one name per line. "
+            "Omit to use every GeoTIFF. One file is used for every VRT. "
+            "Several files must be one per --vrt, in the same order"
         ),
     )
-    parser.add_argument("--output_folder", type=Path, required=True, help="Folder for the cut GeoTIFFs")
+    parser.add_argument(
+        "--output_folder",
+        type=Path,
+        nargs="+",
+        required=True,
+        help="Output folders, one per --vrt, in the same order",
+    )
     parser.add_argument("--workers", type=int, default=1, help="Parallel cuts (default: 1)")
     return parser.parse_args(argv)
 
@@ -351,35 +395,45 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.workers < 1:
         log.error("--workers must be >= 1")
         return 1
-    if not args.vrt.is_file():
-        log.error("--vrt does not exist: %s", args.vrt)
+    if len(args.vrt) != len(args.output_folder):
+        log.error(
+            "--vrt and --output_folder must have the same number of paths (%d VRTs, %d folders)",
+            len(args.vrt),
+            len(args.output_folder),
+        )
         return 1
+    try:
+        txts = resolve_txts(len(args.vrt), args.images_txt)
+    except ValueError as exc:
+        log.error("%s", exc)
+        return 1
+    for vrt_path in args.vrt:
+        if not vrt_path.is_file():
+            log.error("--vrt does not exist: %s", vrt_path)
+            return 1
     if not args.images_folder.is_dir():
         log.error("--images_folder is not a folder: %s", args.images_folder)
         return 1
 
+    shared = all(txt == txts[0] for txt in txts)
     try:
-        names = read_image_names(args.images_txt) if args.images_txt is not None else None
-        tif_paths = select_geotiffs(args.images_folder, names)
-    except ValueError as exc:
-        log.error("%s", exc)
-        return 1
-    if not tif_paths:
-        log.error("No GeoTIFFs to cut under %s", args.images_folder)
-        return 1
-    if names is not None:
-        log.info("Selected %d images listed in --images_txt", len(tif_paths))
-
-    try:
-        footprints = [image_footprint(path) for path in tif_paths]
+        if shared:
+            loaded = [load_footprints(args.images_folder, txts[0])] * len(txts)
+        else:
+            loaded = [load_footprints(args.images_folder, images_txt) for images_txt in txts]
     except Exception as exc:  # noqa: BLE001
         log.error("%s", exc)
         return 1
 
-    args.output_folder.mkdir(parents=True, exist_ok=True)
-    jobs = vrt_jobs(args.vrt, footprints, args.output_folder)
-    failed = run_vrt_jobs(jobs, args.workers)
-    log.info("Finished: wrote=%d, failed=%d", len(jobs) - len(failed), len(failed))
+    failed: List[str] = []
+    n_jobs = 0
+    for vrt_path, output_folder, footprints in zip(args.vrt, args.output_folder, loaded):
+        output_folder.mkdir(parents=True, exist_ok=True)
+        log.info("Cutting %s into %s (%d images)", vrt_path, output_folder, len(footprints))
+        jobs = vrt_jobs(vrt_path, footprints, output_folder)
+        n_jobs += len(jobs)
+        failed.extend(run_vrt_jobs(jobs, args.workers, desc=vrt_path.name))
+    log.info("Finished: wrote=%d, failed=%d", n_jobs - len(failed), len(failed))
     if failed:
         log.error("Failed cuts:")
         for line in failed:
