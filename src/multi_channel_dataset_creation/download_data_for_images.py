@@ -42,10 +42,8 @@ import atexit
 import logging
 import math
 import os
-import shutil
 import sys
 import tempfile
-import threading
 import time
 import urllib.error
 import urllib.parse
@@ -60,26 +58,35 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 # (about 900 MB each) fail to allocate.
 os.environ.setdefault("GDAL_CACHEMAX", "2048")
 
+try:
+    import extract_data_from_vrt
+    from extract_data_from_vrt import (
+        TARGET_CRS,
+        cut_vrt_group,
+        geotiff_profile,
+        image_footprint,
+        list_geotiffs,
+    )
+except ImportError:
+    from multi_channel_dataset_creation import extract_data_from_vrt
+    from multi_channel_dataset_creation.extract_data_from_vrt import (
+        TARGET_CRS,
+        cut_vrt_group,
+        geotiff_profile,
+        image_footprint,
+        list_geotiffs,
+    )
+
 import geopandas as gpd
-import numpy as np
 import pandas as pd
 import rasterio
-from rasterio.crs import CRS
-from rasterio.enums import Resampling
 from rasterio.errors import NotGeoreferencedWarning
-from rasterio.transform import from_bounds
-from rasterio.vrt import WarpedVRT
 from rasterio.warp import transform_bounds
 from rasterio.windows import Window
 from tqdm import tqdm
 
 log = logging.getLogger("download_data_for_images")
 
-TARGET_CRS = "EPSG:25832"
-_TARGET_CRS_OBJ = CRS.from_user_input(TARGET_CRS)
-# One open dataset per worker thread. The national VRTs are expensive to parse,
-# and a dataset must not be read from two threads at once.
-_VRT_THREAD = threading.local()
 _DOWNLOAD_POOL: Optional[ThreadPoolExecutor] = None
 _DOWNLOAD_POOL_SIZE: Optional[int] = None
 WMS_FORMAT = "image/jpeg"
@@ -165,9 +172,10 @@ DATATYPES: Dict[str, dict] = {
 def setup_logging() -> None:
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
-    log.setLevel(logging.INFO)
-    log.handlers.clear()
-    log.addHandler(handler)
+    for logger in (log, extract_data_from_vrt.log):
+        logger.setLevel(logging.INFO)
+        logger.handlers.clear()
+        logger.addHandler(handler)
 
 
 def hide_token(text: str, token: str) -> str:
@@ -176,45 +184,6 @@ def hide_token(text: str, token: str) -> str:
         text = text.replace(token, "***")
         text = text.replace(urllib.parse.quote(token, safe=""), "***")
     return text
-
-
-def list_geotiffs(folder: Path) -> List[Path]:
-    paths = sorted(folder.rglob("*.tif")) + sorted(folder.rglob("*.tiff"))
-    unique: List[Path] = []
-    seen = set()
-    for path in paths:
-        if path.is_file() and path not in seen:
-            seen.add(path)
-            unique.append(path)
-    return unique
-
-
-def image_footprint(path: Path) -> dict:
-    """Read bbox, resolution, and size. Bounds are reprojected to EPSG:25832."""
-    with rasterio.open(path) as src:
-        if src.crs is None:
-            raise ValueError(f"{path} has no CRS")
-        left, bottom, right, top = src.bounds
-        if str(src.crs) != TARGET_CRS:
-            left, bottom, right, top = transform_bounds(
-                src.crs, TARGET_CRS, left, bottom, right, top, densify_pts=21
-            )
-        res_x = float(abs(src.res[0]))
-        res_y = float(abs(src.res[1]))
-        if abs(res_x - res_y) > 1e-6 * max(res_x, res_y):
-            log.warning(
-                "%s has non-square pixels (%.6f x %.6f); using x-resolution",
-                path.name,
-                res_x,
-                res_y,
-            )
-        return {
-            "name": path.name,
-            "bbox": (float(left), float(bottom), float(right), float(top)),
-            "resolution": res_x,
-            "width": int(src.width),
-            "height": int(src.height),
-        }
 
 
 def usable_attribute(value) -> Optional[str]:
@@ -475,26 +444,6 @@ def write_bytes(path: Path, payload: bytes) -> None:
         path.write_bytes(local_out.read_bytes())
 
 
-def geotiff_profile(width: int, height: int, bbox: Bbox, count: int, dtype: str) -> dict:
-    xmin, ymin, xmax, ymax = bbox
-    profile = {
-        "driver": "GTiff",
-        "height": height,
-        "width": width,
-        "count": count,
-        "dtype": dtype,
-        "crs": TARGET_CRS,
-        "transform": from_bounds(xmin, ymin, xmax, ymax, width, height),
-        "compress": "lzw",
-    }
-    # TIFF tiles must be multiples of 16 and no larger than the image.
-    if width >= 16 and height >= 16:
-        profile["tiled"] = True
-        profile["blockxsize"] = max(16, (min(256, width) // 16) * 16)
-        profile["blockysize"] = max(16, (min(256, height) // 16) * 16)
-    return profile
-
-
 def reject_service_error(payload: bytes, content_type: str, folder: str, service_name: str) -> None:
     if (not looks_like_image(payload)) or "xml" in content_type or "text" in content_type:
         snippet = payload[:300].decode("utf-8", errors="replace")
@@ -617,138 +566,6 @@ def download_wcs(job: dict) -> None:
         write_bytes(job["out_path"], local_out.read_bytes())
 
 
-def _configure_gdal_for_vrt() -> None:
-    """Avoid a directory listing for every source file inside a large VRT."""
-    os.environ.setdefault("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR")
-    os.environ.setdefault("GDAL_MAX_DATASET_POOL_SIZE", "512")
-
-
-def _cached_vrt(path: Path):
-    """Return this thread's open dataset for path, opening it on first use."""
-    _configure_gdal_for_vrt()
-    cache = getattr(_VRT_THREAD, "datasets", None)
-    if cache is None:
-        cache = {}
-        _VRT_THREAD.datasets = cache
-    key = str(path)
-    dataset = cache.get(key)
-    if dataset is None or dataset.closed:
-        started = time.perf_counter()
-        dataset = rasterio.open(path)
-        log.info("Opened %s in %.1fs", path, time.perf_counter() - started)
-        cache[key] = dataset
-    return dataset
-
-
-def _bounds_in_target_crs(src) -> Bbox:
-    left, bottom, right, top = src.bounds
-    if src.crs != _TARGET_CRS_OBJ:
-        left, bottom, right, top = transform_bounds(src.crs, TARGET_CRS, left, bottom, right, top, densify_pts=21)
-    return float(left), float(bottom), float(right), float(top)
-
-
-# One strip stays near this size. A full 0.1 m oblique DSM frame is ~900 MB.
-STRIP_BYTES = 32 * 1024 * 1024
-
-
-def _strip_rows(width: int, count: int, itemsize: int) -> int:
-    row_bytes = max(1, width * max(1, count) * max(1, itemsize))
-    return max(16, min(512, STRIP_BYTES // row_bytes))
-
-
-def _ensure_inside(src, job: dict) -> None:
-    if src.crs is None:
-        raise RuntimeError(f"{job['path']} has no CRS")
-    src_bounds = _bounds_in_target_crs(src)
-    xmin, ymin, xmax, ymax = job["bbox"]
-    if xmin < src_bounds[0] or ymin < src_bounds[1] or xmax > src_bounds[2] or ymax > src_bounds[3]:
-        raise RuntimeError(f"Footprint {job['bbox']} is not fully inside {job['path']} (bounds {src_bounds})")
-
-
-def _download_vrt_group(jobs: Sequence[dict]) -> None:
-    """Warp one window in row strips and write each job's bands.
-
-    Strips keep a 12500 x 18000 float32 DSM/DTM frame from being allocated
-    all at once (about 900 MB, times the number of worker threads).
-    """
-    job0 = jobs[0]
-    src = _cached_vrt(Path(job0["path"]))
-    _ensure_inside(src, job0)
-    band_lists: List[Optional[List[int]]] = []
-    merged: List[int] = []
-    read_all = False
-    for job in jobs:
-        bands = job.get("bands")
-        if not bands:
-            read_all = True
-            band_lists.append(None)
-            continue
-        selected = [int(band) for band in bands]
-        band_lists.append(selected)
-        for band in selected:
-            if band not in merged:
-                merged.append(band)
-    indexes = None if read_all else merged
-    width = int(job0["width"])
-    height = int(job0["height"])
-    xmin, ymin, xmax, ymax = job0["bbox"]
-    with WarpedVRT(
-        src,
-        crs=TARGET_CRS,
-        transform=from_bounds(xmin, ymin, xmax, ymax, width, height),
-        width=width,
-        height=height,
-        resampling=Resampling[job0["resampling"]],
-        warp_mem_limit=64,
-    ) as warped:
-        if indexes is None:
-            index_groups: List[Optional[List[int]]] = [None] * len(jobs)
-            counts = [warped.count] * len(jobs)
-            read_count = warped.count
-        else:
-            positions = {band: index for index, band in enumerate(indexes)}
-            index_groups = [[positions[band] for band in selected] for selected in band_lists]
-            counts = [len(group) for group in index_groups]  # type: ignore[arg-type]
-            read_count = len(indexes)
-        dtype = warped.dtypes[0]
-        strip_rows = _strip_rows(width, read_count, np.dtype(dtype).itemsize)
-        datasets = []
-        partials = []
-        local_paths = []
-        with tempfile.TemporaryDirectory(prefix="vrt_tile_") as tmp:
-            try:
-                for index, (job, count) in enumerate(zip(jobs, counts)):
-                    out_path = Path(job["out_path"])
-                    out_path.parent.mkdir(parents=True, exist_ok=True)
-                    local_out = Path(tmp) / f"{index}_{out_path.parent.name}_{out_path.name}"
-                    local_paths.append(local_out)
-                    dataset = rasterio.open(
-                        local_out,
-                        "w",
-                        **geotiff_profile(width, height, job["bbox"], count, dtype),
-                    )
-                    datasets.append(dataset)
-                    partials.append(out_path.with_name(out_path.name + ".partial"))
-                row0 = 0
-                while row0 < height:
-                    row_count = min(strip_rows, height - row0)
-                    data = warped.read(indexes=indexes, window=Window(0, row0, width, row_count))
-                    for dst, group in zip(datasets, index_groups):
-                        piece = data if group is None else np.ascontiguousarray(data[group])
-                        dst.write(piece, window=Window(0, row0, width, row_count))
-                    row0 += row_count
-            finally:
-                for dst in datasets:
-                    dst.close()
-            for local_out, partial, job in zip(local_paths, partials, jobs):
-                shutil.copyfile(local_out, partial)
-                os.replace(partial, Path(job["out_path"]))
-
-
-def download_vrt(job: dict) -> None:
-    """Cut the VRT onto the footprint grid and write it as a GeoTIFF."""
-    _download_vrt_group([job])
-
 
 def download_one(job: dict) -> None:
     if job["service"] == "wms":
@@ -756,7 +573,7 @@ def download_one(job: dict) -> None:
     elif job["service"] == "wcs":
         download_wcs(job)
     else:
-        download_vrt(job)
+        cut_vrt_group([job])
 
 
 def _vrt_path(cfg: dict, vrt_root: Path) -> Path:
@@ -846,7 +663,7 @@ atexit.register(_shutdown_download_pool)
 def _run_download_task(task: tuple) -> Sequence[dict]:
     kind, payload = task
     if kind == "group":
-        _download_vrt_group(payload)
+        cut_vrt_group(payload)
         return payload
     download_one(payload)
     return [payload]
